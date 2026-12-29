@@ -8,8 +8,23 @@
   let deckSwiping = false;
   let lastActiveTrigger = null;
 
+  const safeJson = (raw, fallback) => {
+    try {
+      const value = JSON.parse(raw);
+      return value === null || value === undefined ? fallback : value;
+    } catch {
+      return fallback;
+    }
+  };
+  const cleanString = (value, maxLength = 120) =>
+    String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, maxLength);
+  const finiteBid = (value) => {
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? Math.min(Math.floor(n), 50000) : 0;
+  };
+
   const state = {
-    lang: localStorage.getItem("vouw-lang") || "nl",
+    lang: localStorage.getItem("vouw-lang") === "en" ? "en" : "nl",
     bikes: [],
     route: "home",
     ref: null,
@@ -22,7 +37,10 @@
     cfIndex: 0,
     deckIndex: 0,
     compare: [],
-    favorites: JSON.parse(localStorage.getItem("vouw-favorites") || "[]"),
+    favorites: (() => {
+      const saved = safeJson(localStorage.getItem("vouw-favorites"), []);
+      return Array.isArray(saved) ? [...new Set(saved.filter((v) => typeof v === "string"))] : [];
+    })(),
     onlyFavorites: false,
     flipped: false,
   };
@@ -30,28 +48,43 @@
   const bidStore = {
     key: "vouwloods-bids-v1",
     load() {
-      try { return JSON.parse(localStorage.getItem(this.key) || "{}"); }
-      catch { return {}; }
+      const data = safeJson(localStorage.getItem(this.key), {});
+      return data && typeof data === "object" && !Array.isArray(data) ? data : {};
     },
     save(data) { localStorage.setItem(this.key, JSON.stringify(data)); },
+    sanitizeRecord(raw) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+      const currentBid = finiteBid(raw.currentBid);
+      const bidCount = Number.isFinite(Number(raw.bidCount)) ? Math.max(0, Math.min(Math.floor(Number(raw.bidCount)), 100000)) : 0;
+      const history = Array.isArray(raw.history)
+        ? raw.history.slice(0, 20).map((h) => ({
+            amount: finiteBid(h && h.amount),
+            name: cleanString(h && h.name, 40) || "Anoniem",
+            time: Number.isFinite(Number(h && h.time)) ? Number(h.time) : 0,
+          }))
+        : [];
+      return { currentBid, bidCount, history };
+    },
     merge(bikes, sourceData) {
-      const stored = sourceData || this.load();
+      const stored = sourceData && typeof sourceData === "object" && !Array.isArray(sourceData) ? sourceData : this.load();
       bikes.forEach((b) => {
-        const s = stored[b.ref];
+        const s = this.sanitizeRecord(stored[b.ref]);
         if (!s) return;
-        if (s.currentBid > b.currentBid) {
+        if (s.currentBid > (Number(b.currentBid) || 0)) {
           b.currentBid = s.currentBid;
-          b.bidCount = Math.max(b.bidCount, s.bidCount || 0);
+          b.bidCount = Math.max(Number(b.bidCount) || 0, s.bidCount);
         }
-        if (s.history && s.history.length) {
+        if (s.history.length) {
           b.localHistory = s.history;
         }
       });
     },
     getEndpoint(ref) {
       const cfg = window.VOUW && window.VOUW.bidSync;
-      if (!cfg || !cfg.enabled || !cfg.endpoint) return null;
-      const base = cfg.endpoint.replace(/\/+$/, "");
+      if (!cfg || !cfg.enabled || typeof cfg.endpoint !== "string") return null;
+      const base = cfg.endpoint.trim().replace(/\/+$/, "");
+      if (!/^https:\/\//i.test(base)) return null;
+      if (cfg.provider !== "firebase" && cfg.provider !== "rest") return null;
       if (cfg.provider === "firebase") {
         return ref ? `${base}/${encodeURIComponent(ref)}.json` : `${base}.json`;
       }
@@ -98,11 +131,13 @@
     },
     add(ref, amount, name) {
       const data = this.load();
-      const cur = data[ref] || { currentBid: 0, bidCount: 0, history: [] };
-      cur.currentBid = Math.max(cur.currentBid, amount);
+      const cur = this.sanitizeRecord(data[ref]) || { currentBid: 0, bidCount: 0, history: [] };
+      const bidAmount = finiteBid(amount);
+      const cleanName = cleanString(name, 40) || cleanString(state.lang === "nl" ? "Anoniem" : "Anonymous", 40);
+      cur.currentBid = Math.max(cur.currentBid, bidAmount);
       cur.bidCount = (cur.bidCount || 0) + 1;
-      cur.history = cur.history || [];
-      cur.history.unshift({ amount, name: name || (state.lang === "nl" ? "Anoniem" : "Anonymous"), time: Date.now() });
+      cur.history = Array.isArray(cur.history) ? cur.history : [];
+      cur.history.unshift({ amount: bidAmount, name: cleanName, time: Date.now() });
       if (cur.history.length > 20) cur.history.pop();
       data[ref] = cur;
       this.save(data);
@@ -115,7 +150,8 @@
     key: "vouwloods-interest-v1",
     get(ref) {
       try {
-        const store = JSON.parse(localStorage.getItem(this.key) || "{}");
+        const parsed = safeJson(localStorage.getItem(this.key), {});
+        const store = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
         const entry = store[ref] || { saves: 0, views: 0 };
         return {
           saves: entry.saves || 0,
@@ -128,7 +164,8 @@
     recordView(ref) {
       if (!ref) return;
       try {
-        const store = JSON.parse(localStorage.getItem(this.key) || "{}");
+        const parsed = safeJson(localStorage.getItem(this.key), {});
+        const store = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
         if (!store[ref]) store[ref] = { saves: 0, views: 0 };
         store[ref].views = (store[ref].views || 0) + 1;
         localStorage.setItem(this.key, JSON.stringify(store));
@@ -138,7 +175,8 @@
     toggleSave(ref, isSaved) {
       if (!ref) return;
       try {
-        const store = JSON.parse(localStorage.getItem(this.key) || "{}");
+        const parsed = safeJson(localStorage.getItem(this.key), {});
+        const store = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
         if (!store[ref]) store[ref] = { saves: 0, views: 0 };
         store[ref].saves = Math.max(0, (store[ref].saves || 0) + (isSaved ? 1 : -1));
         localStorage.setItem(this.key, JSON.stringify(store));
@@ -147,9 +185,10 @@
     },
     async syncRemote(ref, entry) {
       const cfg = window.VOUW && window.VOUW.bidSync;
-      if (!cfg || !cfg.enabled || !cfg.endpoint || cfg.provider !== "firebase") return;
+      if (!cfg || !cfg.enabled || typeof cfg.endpoint !== "string" || cfg.provider !== "firebase") return;
       try {
-        const base = cfg.endpoint.replace(/\/+$/, "");
+        const base = cfg.endpoint.trim().replace(/\/+$/, "");
+        if (!/^https:\/\//i.test(base)) return;
         const url = `${base}/interest/${encodeURIComponent(ref)}.json`;
         await fetch(url, {
           method: "PATCH",
@@ -355,7 +394,9 @@
   }
 
   function img(path) {
-    return "images/" + path;
+    const p = String(path || "").replace(/\\/g, "/");
+    if (!p || p.startsWith("/") || p.includes("..") || !/^[A-Za-z0-9._\-/]+$/.test(p)) return "";
+    return "images/" + p;
   }
 
   /* ---------- render ---------- */
@@ -422,7 +463,7 @@
 
     const live = state.bikes.filter((b) => b.status === "available");
     const nBikes = live.reduce((s, b) => s + (b.qty || 1), 0);
-    const minP = Math.min(...live.map((b) => b.price));
+    const minP = live.length ? Math.min(...live.map((b) => b.price)) : 0;
     const bids = live.reduce((s, b) => s + (b.bidCount || 0), 0);
     $("#stat-bikes").innerHTML = `<b>${nBikes}</b><span>${L.statBikes}</span>`;
     $("#stat-from").innerHTML = `<b>${euro(minP)}</b><span>${L.statFrom}</span>`;
@@ -460,10 +501,10 @@
       const src = img(b.studio || b.photos[0]);
       const tag = b.studio ? `<span class="badge pair">${L.atmosphere}</span>` : "";
       const pairText = (b.qty || 1) > 1 ? ` · ${L.pair}` : "";
-      return `<a class="cf-card" href="#/bike/${b.ref}">
-        <img src="${src}" alt="${b.brand} ${b.model}">
+      return `<a class="cf-card" href="#/bike/${encodeURIComponent(b.ref)}">
+        <img src="${escapeHtml(src)}" alt="${escapeHtml(b.brand)} ${escapeHtml(b.model)}">
         ${tag}
-        <div class="meta"><small>${b.ref}${pairText}</small><strong>${b.brand} ${b.model}</strong>${euro(b.price)}</div>
+        <div class="meta"><small>${escapeHtml(b.ref)}${pairText}</small><strong>${escapeHtml(b.brand)} ${escapeHtml(b.model)}</strong>${euro(b.price)}</div>
       </a>`;
     }).join("");
     startCoverflowAuto();
@@ -524,6 +565,12 @@
 
   function cardHTML(b) {
     const L = t();
+    const ref = escapeHtml(b.ref);
+    const brand = escapeHtml(b.brand);
+    const model = escapeHtml(b.model);
+    const color = escapeHtml((b.color && b.color[state.lang]) || "");
+    const condition = escapeHtml(b.condition);
+    const conditionLabel = escapeHtml(L.cond[b.condition] || b.condition);
     const inC = state.compare.includes(b.ref);
     const isFav = state.favorites.includes(b.ref);
     const interest = interestStore.get(b.ref);
@@ -531,35 +578,35 @@
     const priceDisplay = (b.qty || 1) > 1 && b.unitPrice
       ? `<div class="price">${euro(b.unitPrice)} <small style="font-size:0.55em;font-weight:400;color:var(--muted)">${L.each} · ${euro(b.price)} ${L.together}</small></div>`
       : `<div class="price">${euro(b.price)}</div>`;
-    return `<article class="card tilt" data-open="${b.ref}">
-      <div class="shot"><img src="${img(b.photos[0])}" alt="${b.brand} ${b.model} (${b.ref})">
-        <button class="btn-card-fav ${isFav ? "active" : ""}" data-fav="${b.ref}" aria-label="${isFav ? L.favRemove : L.favAdd}" title="${isFav ? L.favRemove : L.favAdd}">
+    return `<article class="card tilt" data-open="${ref}">
+      <div class="shot"><img src="${escapeHtml(img(b.photos[0]))}" alt="${brand} ${model} (${ref})">
+        <button class="btn-card-fav ${isFav ? "active" : ""}" data-fav="${ref}" aria-label="${isFav ? L.favRemove : L.favAdd}" title="${isFav ? L.favRemove : L.favAdd}">
           ${heartSvg(isFav)}
         </button>
-        <span class="badge">${b.ref}</span>
+        <span class="badge">${ref}</span>
         ${b.electric ? `<span class="badge e">${L.electric}</span>` : ""}
         ${(b.qty || 1) > 1 ? `<span class="badge pair">${L.pair}</span>` : ""}
-        ${b.status !== "available" ? `<span class="badge ${b.status === "sold" ? "sold" : "res"}">${L.status[b.status]}</span>` : ""}
+        ${b.status !== "available" ? `<span class="badge ${b.status === "sold" ? "sold" : "res"}">${escapeHtml(L.status[b.status] || b.status)}</span>` : ""}
       </div>
       <div class="card-body">
         <div class="sp-interest-pill" style="${interest.saves === 0 && interest.views === 0 ? "display:none" : ""}">
           <span>🔥</span> <strong>${interest.saves}</strong> ${L.peopleSavedShort} &middot; ${interest.views} ${L.viewsShort}
         </div>
-        <div class="refcode">${b.year ? b.year + " · " : ""}${b.color[state.lang]}</div>
-        <h3>${b.brand} ${b.model}</h3>
+        <div class="refcode">${b.year ? escapeHtml(b.year) + " · " : ""}${color}</div>
+        <h3>${brand} ${model}</h3>
         <div class="meta-row">
-          <span class="pill cond-${b.condition}">${L.cond[b.condition] || b.condition}</span>
-          <span class="pill">${b.gears} ${L.gears}</span>
-          <span class="pill">${b.wheel}${L.inch}</span>
-          <span class="pill">${b.weightKg} ${L.kg}</span>
+          <span class="pill cond-${condition}">${conditionLabel}</span>
+          <span class="pill">${escapeHtml(b.gears)} ${L.gears}</span>
+          <span class="pill">${escapeHtml(b.wheel)}${L.inch}</span>
+          <span class="pill">${escapeHtml(b.weightKg)} ${L.kg}</span>
         </div>
         <div class="price-row">
           ${priceDisplay}
-          <div class="bidlet">${highest ? `${L.highest} ${euro(highest)}<br>${b.bidCount} ${L.bids}` : L.noBids}</div>
+          <div class="bidlet">${highest ? `${L.highest} ${euro(highest)}<br>${Number(b.bidCount) || 0} ${L.bids}` : L.noBids}</div>
         </div>
         <div class="card-actions">
-          <button class="btn btn-brass" data-open="${b.ref}">${L.view}</button>
-          <button class="btn btn-ghost" data-compare="${b.ref}" aria-pressed="${inC}">${inC ? L.compared : L.compare}</button>
+          <button class="btn btn-brass" data-open="${ref}">${L.view}</button>
+          <button class="btn btn-ghost" data-compare="${ref}" aria-pressed="${inC}">${inC ? L.compared : L.compare}</button>
         </div>
       </div>
     </article>`;
@@ -770,7 +817,7 @@
       <div class="product">
         <div>
           <div class="viewer" id="viewer">
-            <img class="viewer-img is-on" id="viewer-a" src="${img(bike.photos[0])}" alt="${bike.brand} ${bike.model}">
+            <img class="viewer-img is-on" id="viewer-a" src="${escapeHtml(img(bike.photos[0]))}" alt="${escapeHtml(bike.brand)} ${escapeHtml(bike.model)}">
             <img class="viewer-img" id="viewer-b" alt="">
             <div class="viewer-tools">
               <button class="btn btn-ghost" id="prev-ph" type="button" aria-label="${state.lang === "nl" ? "Vorige foto" : "Previous photo"}">‹</button>
@@ -779,33 +826,33 @@
             </div>
           </div>
           <div class="thumbs">
-            ${bike.photos.map((p, i) => `<button data-photo="${i}" class="${i === 0 ? "on" : ""}" aria-label="${state.lang === "nl" ? `Foto ${i + 1}` : `Photo ${i + 1}`}"><img src="${img(p)}" alt=""></button>`).join("")}
-            ${bike.studio ? `<button data-studio="1" class="studio-thumb" aria-label="${L.atmosphere}"><img src="${img(bike.studio)}" alt=""><span>${L.atmosphere}</span></button>` : ""}
+            ${bike.photos.map((p, i) => `<button data-photo="${i}" class="${i === 0 ? "on" : ""}" aria-label="${state.lang === "nl" ? `Foto ${i + 1}` : `Photo ${i + 1}`}"><img src="${escapeHtml(img(p))}" alt=""></button>`).join("")}
+            ${bike.studio ? `<button data-studio="1" class="studio-thumb" aria-label="${L.atmosphere}"><img src="${escapeHtml(img(bike.studio))}" alt=""><span>${L.atmosphere}</span></button>` : ""}
           </div>
-          <div class="note"><strong>${L.notes}</strong><p>${bike.notes[state.lang]}</p></div>
-          <div class="defect"><strong>${L.defects}</strong><p>${bike.defects[state.lang]}</p></div>
+          <div class="note"><strong>${L.notes}</strong><p>${escapeHtml((bike.notes && bike.notes[state.lang]) || "")}</p></div>
+          <div class="defect"><strong>${L.defects}</strong><p>${escapeHtml((bike.defects && bike.defects[state.lang]) || "")}</p></div>
           <table class="specs">
-            <tr><th>${L.ref}</th><td>${bike.ref}</td></tr>
-            <tr><th>${L.brand}</th><td>${bike.brand}</td></tr>
-            <tr><th>${L.model}</th><td>${bike.model}</td></tr>
-            ${bike.year ? `<tr><th>${L.year}</th><td>${bike.year}</td></tr>` : ""}
-            <tr><th>${L.color}</th><td>${bike.color[state.lang]}</td></tr>
-            <tr><th>${L.gears}</th><td>${bike.gears} ${L.gears}</td></tr>
-            <tr><th>${L.wheel}</th><td>${bike.wheel}"</td></tr>
-            <tr><th>${L.weight}</th><td>${bike.weightKg} kg</td></tr>
-            <tr><th>${L.folded}</th><td>${(trSpecs[bike.folded] && trSpecs[bike.folded][state.lang]) || bike.folded}</td></tr>
-            <tr><th>${L.bar}</th><td>${(trSpecs[bike.bar] && trSpecs[bike.bar][state.lang]) || bike.bar}</td></tr>
-            <tr><th>${L.brakes}</th><td>${(trSpecs[bike.brakes] && trSpecs[bike.brakes][state.lang]) || bike.brakes}</td></tr>
-            <tr><th>${L.tires}</th><td>${(trSpecs[bike.tires] && trSpecs[bike.tires][state.lang]) || bike.tires}</td></tr>
-            <tr><th>${L.included}</th><td>${bike.included.map((item) => (trAcc[item] && trAcc[item][state.lang]) || item).join(", ") || "—"}</td></tr>
+            <tr><th>${L.ref}</th><td>${escapeHtml(bike.ref)}</td></tr>
+            <tr><th>${L.brand}</th><td>${escapeHtml(bike.brand)}</td></tr>
+            <tr><th>${L.model}</th><td>${escapeHtml(bike.model)}</td></tr>
+            ${bike.year ? `<tr><th>${L.year}</th><td>${escapeHtml(bike.year)}</td></tr>` : ""}
+            <tr><th>${L.color}</th><td>${escapeHtml((bike.color && bike.color[state.lang]) || "")}</td></tr>
+            <tr><th>${L.gears}</th><td>${escapeHtml(bike.gears)} ${L.gears}</td></tr>
+            <tr><th>${L.wheel}</th><td>${escapeHtml(bike.wheel)}"</td></tr>
+            <tr><th>${L.weight}</th><td>${escapeHtml(bike.weightKg)} kg</td></tr>
+            <tr><th>${L.folded}</th><td>${(trSpecs[bike.folded] && trSpecs[bike.folded][state.lang]) || escapeHtml(bike.folded)}</td></tr>
+            <tr><th>${L.bar}</th><td>${(trSpecs[bike.bar] && trSpecs[bike.bar][state.lang]) || escapeHtml(bike.bar)}</td></tr>
+            <tr><th>${L.brakes}</th><td>${(trSpecs[bike.brakes] && trSpecs[bike.brakes][state.lang]) || escapeHtml(bike.brakes)}</td></tr>
+            <tr><th>${L.tires}</th><td>${(trSpecs[bike.tires] && trSpecs[bike.tires][state.lang]) || escapeHtml(bike.tires)}</td></tr>
+            <tr><th>${L.included}</th><td>${bike.included.map((item) => escapeHtml((trAcc[item] && trAcc[item][state.lang]) || item)).join(", ") || "—"}</td></tr>
           </table>
           ${trustStripHtml}
         </div>
         <aside class="buybox">
-          <div class="refcode">${bike.ref} · ${L.status[bike.status]}</div>
-          <h1>${bike.brand} ${bike.model}</h1>
+          <div class="refcode">${escapeHtml(bike.ref)} · ${escapeHtml(L.status[bike.status] || bike.status)}</div>
+          <h1>${escapeHtml(bike.brand)} ${escapeHtml(bike.model)}</h1>
           <div class="meta-row">
-            <span class="pill cond-${bike.condition}">${L.cond[bike.condition]}</span>
+            <span class="pill cond-${escapeHtml(bike.condition)}">${escapeHtml(L.cond[bike.condition] || bike.condition)}</span>
             ${bike.electric ? `<span class="pill">${L.electric}</span>` : ""}
           </div>
           <div class="ask">${euro(bike.price)} <small>${L.asking}</small>${qty > 1 && bike.unitPrice ? `<span style="display:block;font-size:0.5em;font-weight:400;color:var(--muted);margin-top:2px">${euro(bike.unitPrice)} ${L.each}</span>` : ""}</div>
@@ -842,14 +889,14 @@
               <a class="btn btn-ghost" target="_blank" rel="noopener" href="${mpHref}" style="flex:1;justify-content:center">${L.mpBtn}</a>
               <button class="btn btn-ghost" id="share" style="padding:10px 14px" aria-label="${L.share}"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-2px"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg></button>
             </div>
-            <button class="btn-buybox-fav ${isFav ? "active" : ""}" data-fav="${bike.ref}" type="button">
+            <button class="btn-buybox-fav ${isFav ? "active" : ""}" data-fav="${escapeHtml(bike.ref)}" type="button">
               ${heartSvg(isFav)}
               <span>${isFav ? L.favRemove : L.favAdd}</span>
             </button>
             ${location.search.includes("admin") ? `<button class="btn btn-ghost" id="copy-listing">${L.copyListing}</button>` : ""}
           </div>
-          <p class="lead-s" style="margin-top:14px;line-height:1.75"><strong>${L.pickup}:</strong> ${window.VOUW.city}, ${regionText} · ${pickupHoursText}<br>
-          <strong>${L.pay}:</strong> ${paymentText}${window.VOUW.whatsapp ? `<br><strong>WhatsApp:</strong> <a target="_blank" rel="noopener" href="${waLink(bike)}" style="color:#25d366;font-weight:600;text-decoration:underline">${formatPhone(window.VOUW.whatsapp)}</a>` : ""}${window.VOUW.email ? `<br><strong>${L.email}:</strong> <a href="${emailLink(bike)}" style="color:var(--signal);text-decoration:underline">${window.VOUW.email}</a>` : ""}</p>
+          <p class="lead-s" style="margin-top:14px;line-height:1.75"><strong>${L.pickup}:</strong> ${escapeHtml(window.VOUW.city)}, ${escapeHtml(regionText)} · ${escapeHtml(pickupHoursText)}<br>
+          <strong>${L.pay}:</strong> ${escapeHtml(paymentText)}${window.VOUW.whatsapp ? `<br><strong>WhatsApp:</strong> <a target="_blank" rel="noopener" href="${waLink(bike)}" style="color:#25d366;font-weight:600;text-decoration:underline">${escapeHtml(formatPhone(window.VOUW.whatsapp))}</a>` : ""}${window.VOUW.email ? `<br><strong>${L.email}:</strong> <a href="${emailLink(bike)}" style="color:var(--signal);text-decoration:underline">${escapeHtml(window.VOUW.email)}</a>` : ""}</p>
         </aside>
       </div>`;
 
@@ -915,8 +962,8 @@
       if (bike.status !== "available") return toast(L.bidReserved);
       const fd = new FormData(e.target);
       const amount = Math.floor(Number(fd.get("amount")));
-      const name = String(fd.get("name") || "").trim();
-      if (!amount || !Number.isFinite(amount) || amount < minNext || amount > 50000) return toast(L.bidLow);
+      const name = cleanString(fd.get("name"), 40);
+      if (!Number.isFinite(amount) || amount < minNext || amount > 50000) return toast(L.bidLow);
       const rec = bidStore.add(bike.ref, amount, name);
       bike.currentBid = rec.currentBid;
       bike.bidCount = rec.bidCount;
@@ -998,27 +1045,27 @@
       },
       {
         label: L.condition || (state.lang === "nl" ? "Staat" : "Condition"),
-        render: (b) => `<span class="pill cond-${b.condition}">${L.cond[b.condition] || b.condition}</span>`,
+        render: (b) => `<span class="pill cond-${escapeHtml(b.condition)}">${escapeHtml(L.cond[b.condition] || b.condition)}</span>`,
       },
       {
         label: L.gears,
-        render: (b) => `<strong>${b.gears}</strong> ${L.gears}`,
+        render: (b) => `<strong>${escapeHtml(b.gears)}</strong> ${L.gears}`,
       },
       {
         label: L.brakes,
-        render: (b) => trSpecs[b.brakes]?.[state.lang] || b.brakes,
+        render: (b) => escapeHtml(trSpecs[b.brakes]?.[state.lang] || b.brakes),
       },
       {
         label: L.weight,
-        render: (b) => `${b.weightKg} ${L.kg}`,
+        render: (b) => `${escapeHtml(b.weightKg)} ${L.kg}`,
       },
       {
         label: L.wheel,
-        render: (b) => `${b.wheel}${L.inch}`,
+        render: (b) => `${escapeHtml(b.wheel)}${L.inch}`,
       },
       {
         label: L.folded,
-        render: (b) => trSpecs[b.folded]?.[state.lang] || b.folded,
+        render: (b) => escapeHtml(trSpecs[b.folded]?.[state.lang] || b.folded),
       },
       {
         label: L.electricLabel || (state.lang === "nl" ? "Elektrische motor" : "Electric motor"),
@@ -1026,11 +1073,11 @@
       },
       {
         label: L.included,
-        render: (b) => (b.included || []).map((acc) => `<span class="pill" style="display:inline-block;margin:2px 4px 2px 0">${trAcc[acc]?.[state.lang] || acc}</span>`).join(""),
+        render: (b) => (b.included || []).map((acc) => `<span class="pill" style="display:inline-block;margin:2px 4px 2px 0">${escapeHtml(trAcc[acc]?.[state.lang] || acc)}</span>`).join(""),
       },
       {
         label: L.defects,
-        render: (b) => `<small style="color:var(--muted);line-height:1.4;display:block">${escapeHtml(b.defects[state.lang] || "")}</small>`,
+        render: (b) => `<small style="color:var(--muted);line-height:1.4;display:block">${escapeHtml((b.defects && b.defects[state.lang]) || "")}</small>`,
       },
     ];
 
@@ -1054,21 +1101,21 @@
                 <th class="row-label"></th>
                 ${items.map((b) => `
                   <th class="compare-col-header" style="width:${Math.floor(100 / items.length)}%">
-                    <a href="#/bike/${b.ref}" class="cmp-card-link" onclick="window._closeCompare && window._closeCompare()">
-                      <img src="${img(b.photos[0])}" alt="${b.brand} ${b.model}">
+                    <a href="#/bike/${encodeURIComponent(b.ref)}" class="cmp-card-link" onclick="window._closeCompare && window._closeCompare()">
+                      <img src="${escapeHtml(img(b.photos[0]))}" alt="${escapeHtml(b.brand)} ${escapeHtml(b.model)}">
                     </a>
-                    <div style="font-size:11px;color:var(--brass);letter-spacing:0.08em;margin-top:4px">${b.ref}</div>
-                    <h3>${b.brand} ${b.model}</h3>
+                    <div style="font-size:11px;color:var(--brass);letter-spacing:0.08em;margin-top:4px">${escapeHtml(b.ref)}</div>
+                    <h3>${escapeHtml(b.brand)} ${escapeHtml(b.model)}</h3>
                     <div class="price" style="margin:4px 0 10px">${euro(b.price)}</div>
                     <a class="btn btn-wa" target="_blank" rel="noopener" href="${waLink(b)}" style="margin-bottom:6px;font-size:12px;padding:8px">
                       <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-2px;margin-right:4px"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
                       ${L.waBtn}
                     </a>
-                    <a class="btn btn-brass" href="#/bike/${b.ref}" onclick="window._closeCompare && window._closeCompare()" style="font-size:12px;padding:6px;margin-bottom:6px">
+                    <a class="btn btn-brass" href="#/bike/${encodeURIComponent(b.ref)}" onclick="window._closeCompare && window._closeCompare()" style="font-size:12px;padding:6px;margin-bottom:6px">
                       ${L.view}
                     </a>
                     <div>
-                      <button class="compare-remove-btn" data-cmp-rm="${b.ref}" aria-label="${L.compareRemove || "Verwijderen"}: ${b.brand} ${b.model} (${b.ref})">✕ ${L.compareRemove || (state.lang === "nl" ? "Verwijderen" : "Remove")}</button>
+                      <button class="compare-remove-btn" data-cmp-rm="${escapeHtml(b.ref)}" aria-label="${L.compareRemove || "Verwijderen"}: ${escapeHtml(b.brand)} ${escapeHtml(b.model)} (${escapeHtml(b.ref)})">✕ ${L.compareRemove || (state.lang === "nl" ? "Verwijderen" : "Remove")}</button>
                     </div>
                   </th>
                 `).join("")}
@@ -1131,9 +1178,9 @@
     tray.innerHTML = `
       <div style="display:flex;align-items:center;gap:8px;cursor:pointer" id="cmp-open-tray" title="${L.compareOpen}">
         <strong style="color:var(--brass);font-size:13px;letter-spacing:0.04em">${L.compareTitle}:</strong>
-        ${items.map((b) => `<img src="${img(b.photos[0])}" alt="${b.ref}" title="${b.brand} ${b.model}" style="width:48px;height:36px;object-fit:cover;border-radius:6px;border:1px solid var(--line)">`).join("")}
+        ${items.map((b) => `<img src="${escapeHtml(img(b.photos[0]))}" alt="${escapeHtml(b.ref)}" title="${escapeHtml(b.brand)} ${escapeHtml(b.model)}" style="width:48px;height:36px;object-fit:cover;border-radius:6px;border:1px solid var(--line)">`).join("")}
       </div>
-      <div class="sp" style="font-size:12px;cursor:pointer" id="cmp-open-text">${items.map((b) => `<strong>${b.ref}</strong> (${euro(b.price)})`).join(" vs ")}</div>
+      <div class="sp" style="font-size:12px;cursor:pointer" id="cmp-open-text">${items.map((b) => `<strong>${escapeHtml(b.ref)}</strong> (${euro(b.price)})`).join(" vs ")}</div>
       <button class="btn btn-brass" id="cmp-open-btn" style="padding:8px 14px;font-size:13px;white-space:nowrap;font-weight:600">
         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" style="vertical-align:-2px;margin-right:4px"><rect x="3" y="3" width="7" height="18" rx="1"/><rect x="14" y="3" width="7" height="18" rx="1"/></svg>
         ${L.compareOpen || (state.lang === "nl" ? "Vergelijk nu" : "Compare now")} (${items.length})
@@ -1317,9 +1364,28 @@
     }
   });
 
+  function normalizeBikes(data) {
+    if (!Array.isArray(data)) return [];
+    return data
+      .filter((b) => b && typeof b === "object" && typeof b.ref === "string" && typeof b.brand === "string" && typeof b.model === "string" && Number.isFinite(Number(b.price)))
+      .map((b) => ({
+        ...b,
+        photos: Array.isArray(b.photos) ? b.photos.filter((p) => typeof p === "string").slice(0, 40) : [],
+        included: Array.isArray(b.included) ? b.included.map((i) => String(i)).slice(0, 40) : [],
+        color: b.color && typeof b.color === "object" ? b.color : { nl: "", en: "" },
+        notes: b.notes && typeof b.notes === "object" ? b.notes : { nl: "", en: "" },
+        defects: b.defects && typeof b.defects === "object" ? b.defects : { nl: "", en: "" },
+        currentBid: finiteBid(b.currentBid),
+        bidCount: Number.isFinite(Number(b.bidCount)) ? Math.max(0, Math.floor(Number(b.bidCount))) : 0,
+        price: Number(b.price),
+        minBid: Number.isFinite(Number(b.minBid)) ? Number(b.minBid) : 0,
+      }));
+  }
+
   function boot(data) {
     try {
-      state.bikes = data;
+      state.bikes = normalizeBikes(data);
+      if (!state.bikes.length) throw new Error("No valid bikes in data");
       bidStore.merge(state.bikes);
       render();
       visitorCounter();

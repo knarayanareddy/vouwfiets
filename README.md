@@ -13,7 +13,7 @@ Bilingual (NL/EN) folding-bike warehouse showroom for a Delft seller. Linked dir
 Serve the root directory directly with any HTTP server:
 
 ```bash
-python3 -m http.server 8080 --bind 0.0.0.0
+python3 -m http.server 8080 --bind 127.0.0.1
 # or npx serve .
 ```
 
@@ -63,7 +63,7 @@ To enable **real-time live bid synchronization** across all visitors' devices us
      }
    }
    ```
-4. Copy your database URL into **`js/config.js`**:
+4. Copy your database URL into **`js/config.js`** (the endpoint must start with `https://`; non-HTTPS endpoints are ignored):
    ```javascript
    bidSync: {
      enabled: true,
@@ -83,3 +83,20 @@ Edit **`js/config.js`** to configure:
 - Marktplaats profile URL
 - Pickup hours and payment options (Tikkie / Cash)
 - `demoInventory: false`
+
+
+---
+
+## 5. Security and Checks
+
+- **Static storage only:** the site has no backend. Bids and favorites live in browser `localStorage`, and optional bid sync uses a Firebase/HTTPS endpoint only when configured.
+- **Input handling:** inventory comes from `data/bikes.json`. The UI validates records on load, escapes listing fields before inserting HTML, limits bid names to 40 characters and bid amounts to 50000, and clamps synced bid history to 20 entries. Image paths are restricted to local `images/` paths.
+- **Framing and headers:** `vercel.json` sets a CSP `frame-ancestors` allowlist for `kiranreddy.nl` domains plus `base-uri`, `object-src 'none'` and `form-action 'self'`; `index.html` sets `Referrer-Policy`.
+- **Inventory sync:** `scripts/sync-bikes.sh` converts `data/bikes.json` into the offline fallback `js/bikes.js`. CI validates the JSON, checks JS syntax, verifies `js/bikes.js` is in sync, then deploys GitHub Pages. Actions are pinned by SHA, with least-privilege permissions and Dependabot updates.
+- **Local checks:**
+  ```bash
+  jq -e 'type == "array" and length > 0' data/bikes.json
+  for f in js/*.js; do node --check "$f"; done
+  sh ./scripts/sync-bikes.sh && git diff --exit-code -- js/bikes.js
+  ```
+- **Not verified in CI:** browser rendering, WhatsApp/email deep links, and live Firebase sync are not exercised automatically. Test them in a browser before sharing new links.
