@@ -21,7 +21,7 @@ window.VOUW = {
   bidSync: {
     enabled: true,
     provider: "firebase", // "firebase" | "rest" | "none"
-    endpoint: "", // e.g. "https://<PROJECT-ID>.firebasedatabase.app/bids"
+    endpoint: "", // must be https:// (e.g. "https://<PROJECT-ID>.firebasedatabase.app/bids")
     pollIntervalMs: 30000,
   },
 };
